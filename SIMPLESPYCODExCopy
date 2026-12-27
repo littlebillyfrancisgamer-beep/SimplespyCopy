@@ -1,0 +1,904 @@
+-- WrenchSpy: all-in-one remote spy (needs an executor environment)
+local CFG = {
+	toggleKey = Enum.KeyCode.RightControl,
+	maxRemotes = 300, maxCalls = 100, maxQueue = 500,
+	maxDepth = 8, maxItems = 500, maxCodeChars = 16000,
+}
+
+local env = getgenv and getgenv() or _G
+if env.WrenchSpyUnload then env.WrenchSpyUnload() end
+
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+
+local METHODS = { RemoteEvent = "FireServer", UnreliableRemoteEvent = "FireServer", RemoteFunction = "InvokeServer" }
+local state = { alive = true, paused = false, incoming = false, filter = "Out", search = "" }
+local logs, order, queue, conns, incomingConns = {}, {}, {}, {}, {}
+local ignored, blocked = {}, {}
+local selected, callIndex, dirty = nil, 1, true
+
+---------------- capture ----------------
+local function snapshot(v, depth, seen, budget)
+	if type(v) ~= "table" then return v end
+	if seen[v] then return seen[v] end
+	if depth > CFG.maxDepth then return "<depth limit>" end
+	local out = {}
+	seen[v] = out
+	for k, x in next, v do
+		budget.n = budget.n + 1
+		if budget.n > CFG.maxItems then budget.cut = true break end
+		out[k] = snapshot(x, depth + 1, seen, budget)
+	end
+	return out
+end
+
+-- runs inside hooks: no namecalls, no yielding, no UI
+local function capture(remote, direction, caller, ...)
+	if state.paused or ignored[remote] or #queue >= CFG.maxQueue then return end
+	local args, budget = table.pack(...), { n = 0 }
+	for i = 1, args.n do args[i] = snapshot(args[i], 1, {}, budget) end
+	queue[#queue + 1] = { remote = remote, dir = direction, args = args, caller = caller, cut = budget.cut, time = os.clock() }
+end
+
+-- returns true when the call must be swallowed
+local function onOutgoing(remote, method, ...)
+	if not state.alive or typeof(remote) ~= "Instance" then return false end
+	if METHODS[remote.ClassName] ~= method or checkcaller() then return false end
+	capture(remote, "Out", CFG.caller ~= false and getcallingscript and getcallingscript() or nil, ...)
+	return blocked[remote] == true
+end
+
+-- hooks install once per session; re-running only swaps the handler
+local hooks = env.WrenchSpyHooks
+if not hooks then
+	hooks = {}
+	env.WrenchSpyHooks = hooks
+end
+hooks.handler = onOutgoing
+
+local hookError
+if not (hookmetamethod and hookfunction and newcclosure and getnamecallmethod and checkcaller) then
+	hookError = "executor lacks hook APIs: outgoing capture disabled"
+elseif not hooks.installed then
+	local ok, err = pcall(function()
+		local oldNamecall
+		oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if (method == "FireServer" or method == "InvokeServer") and hooks.handler and hooks.handler(self, method, ...) then
+				return
+			end
+			if setnamecallmethod then setnamecallmethod(method) end
+			return oldNamecall(self, ...)
+		end))
+		for class, method in pairs(METHODS) do
+			local old
+			old = hookfunction(Instance.new(class)[method], newcclosure(function(self, ...)
+				if hooks.handler and hooks.handler(self, method, ...) then return end
+				return old(self, ...)
+			end))
+		end
+	end)
+	-- never retry a partial install, that would stack hooks
+	hooks.installed = true
+	if not ok then hooks.error = "hook install failed: " .. tostring(err) end
+end
+hookError = hookError or hooks.error
+
+---------------- serializer ----------------
+local function quote(s)
+	return '"' .. s:gsub('[%c\\"\128-\255]', function(c)
+		return string.format("\\%03d", string.byte(c))
+	end) .. '"'
+end
+
+local function num(n)
+	if n ~= n then return "0/0" end
+	if n == math.huge then return "math.huge" end
+	if n == -math.huge then return "-math.huge" end
+	return string.format("%.17g", n)
+end
+
+local function nums(...)
+	local t = { ... }
+	for i = 1, #t do t[i] = num(t[i]) end
+	return table.concat(t, ", ")
+end
+
+local function path(obj)
+	if obj == game then return "game" end
+	local parent = obj.Parent
+	if not parent then return "nil --[[ nil-parented " .. quote(obj.Name) .. " ]]" end
+	if parent == game then
+		local ok, service = pcall(game.GetService, game, obj.ClassName)
+		if ok and service == obj then return "game:GetService(" .. quote(obj.ClassName) .. ")" end
+	end
+	local note = parent:FindFirstChild(obj.Name) ~= obj and " --[[ duplicate name ]]" or ""
+	return path(parent) .. (CFG.findFirst and ":FindFirstChild(" or ":WaitForChild(") .. quote(obj.Name) .. ")" .. note
+end
+
+local function ser(v, indent, seen)
+	local t = typeof(v)
+	if t == "nil" or t == "boolean" then return tostring(v) end
+	if t == "number" then return num(v) end
+	if t == "string" then return quote(v) end
+	if t == "Instance" then return path(v) end
+	if t == "EnumItem" then return tostring(v) end
+	if t == "Vector3" then return "Vector3.new(" .. nums(v.X, v.Y, v.Z) .. ")" end
+	if t == "Vector2" then return "Vector2.new(" .. nums(v.X, v.Y) .. ")" end
+	if t == "CFrame" then return "CFrame.new(" .. nums(v:GetComponents()) .. ")" end
+	if t == "Color3" then return "Color3.new(" .. nums(v.R, v.G, v.B) .. ")" end
+	if t == "UDim" then return "UDim.new(" .. nums(v.Scale, v.Offset) .. ")" end
+	if t == "UDim2" then return "UDim2.new(" .. nums(v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset) .. ")" end
+	if t == "BrickColor" then return "BrickColor.new(" .. quote(v.Name) .. ")" end
+	if t == "table" then
+		if seen[v] then return "nil --[[ cycle ]]" end
+		seen[v] = true
+		local parts, pad = {}, indent .. "    "
+		for k, x in next, v do
+			parts[#parts + 1] = pad .. "[" .. ser(k, pad, seen) .. "] = " .. ser(x, pad, seen)
+		end
+		seen[v] = nil
+		if #parts == 0 then return "{}" end
+		return "{\n" .. table.concat(parts, ",\n") .. "\n" .. indent .. "}"
+	end
+	return "nil --[[ unsupported " .. t .. " ]]"
+end
+
+local function generate(log, call)
+	local lines = { "-- " .. log.remote.ClassName .. (call.dir == "Out" and " client -> server" or " server -> client") }
+	if call.caller then lines[#lines + 1] = "-- caller: " .. path(call.caller) end
+	if call.cut then lines[#lines + 1] = "-- WARNING: arguments truncated" end
+	local names = {}
+	for i = 1, call.args.n do
+		names[i] = "arg" .. i
+		lines[#lines + 1] = "local arg" .. i .. " = " .. ser(call.args[i], "", {})
+	end
+	lines[#lines + 1] = "local remote = " .. path(log.remote)
+	local list = table.concat(names, ", ")
+	if call.dir == "Out" then
+		lines[#lines + 1] = "remote:" .. METHODS[log.remote.ClassName] .. "(" .. list .. ")"
+	else
+		lines[#lines + 1] = "firesignal(remote.OnClientEvent" .. (list ~= "" and ", " .. list or "") .. ")"
+	end
+	return table.concat(lines, "\n")
+end
+
+---------------- GUI ----------------
+local C = {
+	bg = Color3.fromRGB(16, 16, 20), panel = Color3.fromRGB(25, 25, 32),
+	btn = Color3.fromRGB(38, 38, 48), text = Color3.fromRGB(232, 232, 240),
+	accent = Color3.fromRGB(236, 120, 180),
+}
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+
+local function text(class, str, pos, size, parent)
+	local o = new(class, {
+		Text = str, Position = pos, Size = size, TextColor3 = C.text, BackgroundColor3 = C.btn,
+		BorderSizePixel = 0, Font = Enum.Font.GothamMedium, TextSize = 12,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, parent)
+	new("UICorner", { CornerRadius = UDim.new(0, 6) }, o)
+	return o
+end
+
+local function button(str, pos, size, parent, fn)
+	local b = text("TextButton", str, pos, size, parent)
+	b.Activated:Connect(fn)
+	return b
+end
+
+local gui = new("ScreenGui", { Name = "WrenchSpy", ResetOnSpawn = false, DisplayOrder = 999 },
+	gethui and gethui() or Players.LocalPlayer:WaitForChild("PlayerGui"))
+local win = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(620, 380), BackgroundColor3 = C.bg, BorderSizePixel = 0,
+}, gui)
+new("UICorner", {}, win)
+new("UIStroke", { Color = C.accent, Transparency = 0.5 }, win)
+local view = workspace.CurrentCamera.ViewportSize
+new("UIScale", { Scale = math.min(1, view.X * 0.92 / 620, view.Y * 0.86 / 380) }, win)
+
+local title = text("TextLabel", "  WrenchSpy :3", UDim2.fromOffset(6, 6), UDim2.new(1, -44, 0, 28), win)
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Active = true
+
+local status = text("TextLabel", hookError or "ready", UDim2.new(0, 6, 1, -24), UDim2.new(1, -12, 0, 18), win)
+status.BackgroundTransparency = 1
+
+local list = new("ScrollingFrame", {
+	Position = UDim2.fromOffset(6, 98), Size = UDim2.new(0, 200, 1, -126), BackgroundColor3 = C.panel,
+	BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, win)
+new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
+local scroll = new("ScrollingFrame", {
+	Position = UDim2.fromOffset(212, 66), Size = UDim2.new(1, -218, 1, -160), BackgroundColor3 = C.panel,
+	BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.XY,
+}, win)
+local code = new("TextBox", {
+	Text = "-- pick a remote", AutomaticSize = Enum.AutomaticSize.XY, BackgroundTransparency = 1,
+	TextColor3 = C.text, Font = Enum.Font.Code, TextSize = 13, MultiLine = true,
+	ClearTextOnFocus = false, TextEditable = false,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+}, scroll)
+
+local function current()
+	local log = selected
+	if not log then return end
+	return log, log.calls[callIndex]
+end
+
+local function showCode()
+	local log, call = current()
+	if not call then code.Text = "-- pick a remote" return end
+	local ok, result = pcall(generate, log, call)
+	code.Text = ok and result:sub(1, CFG.maxCodeChars) or "-- serialize failed: " .. tostring(result)
+	status.Text = string.format("call %d/%d  ignored=%s blocked=%s", callIndex, #log.calls,
+		tostring(ignored[log.remote] == true), tostring(blocked[log.remote] == true))
+end
+
+local function clear()
+	logs, order, queue, selected, callIndex, dirty = {}, {}, {}, nil, 1, true
+	showCode()
+end
+
+local function copy(str)
+	if setclipboard then setclipboard(str) status.Text = "copied~" else status.Text = "no setclipboard here" end
+end
+
+local function watch(o)
+	if incomingConns[o] or not (o:IsA("RemoteEvent") or o:IsA("UnreliableRemoteEvent")) then return end
+	incomingConns[o] = o.OnClientEvent:Connect(function(...)
+		if state.incoming then capture(o, "In", nil, ...) end
+	end)
+end
+
+-- top row: filters and global controls
+button("Outgoing", UDim2.fromOffset(6, 38), UDim2.fromOffset(98, 26), win, function() state.filter = "Out" dirty = true end)
+button("Incoming", UDim2.fromOffset(108, 38), UDim2.fromOffset(98, 26), win, function()
+	state.filter, state.incoming, dirty = "In", true, true
+	-- connecting drains events queued on remotes with no listener yet, so it is opt-in
+	for _, o in ipairs(game:GetDescendants()) do pcall(watch, o) end
+	if not conns.added then conns.added = game.DescendantAdded:Connect(function(o) pcall(watch, o) end) end
+end)
+local pauseBtn
+pauseBtn = button("Pause", UDim2.fromOffset(212, 38), UDim2.fromOffset(80, 24), win, function()
+	state.paused = not state.paused
+	pauseBtn.Text = state.paused and "Resume" or "Pause"
+end)
+button("Clear", UDim2.fromOffset(296, 38), UDim2.fromOffset(70, 24), win, clear)
+button("Unignore all", UDim2.fromOffset(370, 38), UDim2.fromOffset(100, 24), win, function() table.clear(ignored) showCode() end)
+button("Unblock all", UDim2.fromOffset(474, 38), UDim2.fromOffset(100, 24), win, function() table.clear(blocked) showCode() end)
+
+local search = text("TextBox", "", UDim2.fromOffset(6, 68), UDim2.fromOffset(200, 26), win)
+search.PlaceholderText, search.ClearTextOnFocus = "search remotes", false
+search:GetPropertyChangedSignal("Text"):Connect(function() state.search = search.Text:lower() dirty = true end)
+
+-- action rows
+local function action(str, col, row, fn)
+	button(str, UDim2.new(0, 212 + (col - 1) * 101, 1, -90 + (row - 1) * 32), UDim2.fromOffset(97, 28), win, fn)
+end
+action("< Older", 1, 1, function() local log = current() if log then callIndex = math.max(1, callIndex - 1) showCode() end end)
+action("Newer >", 2, 1, function() local log = current() if log then callIndex = math.min(#log.calls, callIndex + 1) showCode() end end)
+action("Copy code", 3, 1, function() local _, call = current() if call then copy(code.Text) end end)
+action("Copy path", 4, 1, function() local log = current() if log then copy(path(log.remote)) end end)
+action("Replay", 1, 2, function()
+	local log, call = current()
+	if not call then return end
+	local remote, a = log.remote, call.args
+	task.spawn(function()
+		local ok, err = pcall(function()
+			if call.dir == "Out" then
+				remote[METHODS[remote.ClassName]](remote, table.unpack(a, 1, a.n))
+			else
+				assert(firesignal, "no firesignal here")
+				firesignal(remote.OnClientEvent, table.unpack(a, 1, a.n))
+			end
+		end)
+		status.Text = ok and "replayed~" or "replay failed: " .. tostring(err)
+	end)
+end)
+action("Ignore", 2, 2, function() local log = current() if log then ignored[log.remote] = not ignored[log.remote] or nil showCode() end end)
+action("Block", 3, 2, function()
+	local log = current()
+	if not log then return end
+	if log.dir ~= "Out" then status.Text = "block works on outgoing only" return end
+	blocked[log.remote] = not blocked[log.remote] or nil
+	showCode()
+end)
+action("Decompile", 4, 2, function()
+	local _, call = current()
+	if not (call and call.caller and decompile) then status.Text = "no caller or no decompiler" return end
+	local ok, src = pcall(decompile, call.caller)
+	code.Text = tostring(src):sub(1, CFG.maxCodeChars)
+	status.Text = ok and "decompiled caller" or "decompile failed"
+end)
+
+local rowFor = {}
+local function redraw()
+	local want = {}
+	for i, log in ipairs(order) do
+		if log.dir == state.filter and log.name:lower():find(state.search, 1, true) then
+			want[log] = true
+			local b = rowFor[log]
+			if not b then
+				b = button("", UDim2.new(), UDim2.new(1, -6, 0, 26), list, function()
+					selected, callIndex, dirty = log, #log.calls, true
+					showCode()
+				end)
+				rowFor[log] = b
+			end
+			b.Text, b.LayoutOrder = log.name .. "  x" .. log.total, i
+			local on = selected == log
+			b.BackgroundColor3 = on and C.accent or C.btn
+			b.TextColor3 = on and C.bg or C.text
+		end
+	end
+	for log, b in pairs(rowFor) do
+		if not want[log] then b:Destroy() rowFor[log] = nil end
+	end
+end
+
+local function drain()
+	local batch = queue
+	queue = {}
+	for _, call in ipairs(batch) do
+		local key = call.dir
+		local byDir = logs[call.remote]
+		if not byDir then byDir = {} logs[call.remote] = byDir end
+		local log = byDir[key]
+		if not log and #order < CFG.maxRemotes then
+			log = { remote = call.remote, dir = key, name = call.remote.Name, calls = {}, total = 0 }
+			byDir[key] = log
+			order[#order + 1] = log
+		end
+		if log then
+			log.total = log.total + 1
+			table.insert(log.calls, call)
+			if #log.calls > CFG.maxCalls then
+				table.remove(log.calls, 1)
+				if selected == log then callIndex = math.max(1, callIndex - 1) end
+			end
+			dirty = true
+		end
+	end
+end
+
+local last = 0
+conns.tick = RunService.Heartbeat:Connect(function()
+	if os.clock() - last < 0.2 then return end
+	last = os.clock()
+	drain()
+	if dirty then dirty = false redraw() end
+end)
+
+-- drag, hotkey, minimize, unload
+local dragStart, winStart
+local function pressed(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+title.InputBegan:Connect(function(i) if pressed(i) then dragStart, winStart = i.Position, win.Position end end)
+conns.move = UIS.InputChanged:Connect(function(i)
+	if dragStart and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+		local d = i.Position - dragStart
+		local v = workspace.CurrentCamera.ViewportSize
+		win.Position = UDim2.new(winStart.X.Scale, math.clamp(winStart.X.Offset + d.X, -v.X / 2 + 60, v.X / 2 - 60),
+			winStart.Y.Scale, math.clamp(winStart.Y.Offset + d.Y, -v.Y / 2 + 30, v.Y / 2 - 30))
+	end
+end)
+conns.up = UIS.InputEnded:Connect(function(i) if pressed(i) then dragStart = nil end end)
+
+local opener = button("Spy", UDim2.fromOffset(10, 120), UDim2.fromOffset(44, 28), gui, function() win.Visible = true end)
+opener.Visible = false
+win:GetPropertyChangedSignal("Visible"):Connect(function() opener.Visible = not win.Visible end)
+button("-", UDim2.new(1, -34, 0, 6), UDim2.fromOffset(28, 28), win, function() win.Visible = false end)
+conns.key = UIS.InputBegan:Connect(function(i, processed)
+	if not processed and i.KeyCode == CFG.toggleKey then win.Visible = not win.Visible end
+end)
+
+local function unload()
+	state.alive = false
+	hooks.handler = nil -- hooks stay installed as pure passthrough
+	for _, c in pairs(conns) do c:Disconnect() end
+	for _, c in pairs(incomingConns) do c:Disconnect() end
+	gui:Destroy()
+	env.WrenchSpyUnload = nil
+end
+env.WrenchSpyUnload = unload
+button("Unload", UDim2.fromOffset(578, 38), UDim2.fromOffset(36, 24), win, unload).TextSize = 9
+
+---------------- restyle + editable code box ----------------
+C.bg, C.panel = Color3.fromRGB(17, 18, 27), Color3.fromRGB(24, 26, 38)
+C.btn, C.text = Color3.fromRGB(36, 39, 56), Color3.fromRGB(236, 238, 248)
+C.accent = Color3.fromRGB(139, 124, 255)
+local line = Color3.fromRGB(52, 56, 80)
+
+for _, o in ipairs(gui:GetDescendants()) do
+	if o:IsA("UICorner") then
+		o.CornerRadius = UDim.new(0, 8)
+	elseif o:IsA("UIStroke") then
+		o.Color, o.Transparency = line, 0
+	elseif o:IsA("TextButton") or o:IsA("TextLabel") then
+		o.BackgroundColor3, o.TextColor3, o.Font = C.btn, C.text, Enum.Font.GothamMedium
+		o.TextSize = o.Text == "Unload" and 9 or 12
+	elseif o:IsA("TextBox") then
+		o.BackgroundColor3, o.TextColor3 = C.panel, C.text
+	elseif o:IsA("ScrollingFrame") then
+		o.BackgroundColor3, o.ScrollBarImageColor3 = C.panel, line
+	end
+end
+win.BackgroundColor3 = C.bg
+title.Text, title.BackgroundTransparency, title.TextColor3 = "WrenchSpy", 1, C.accent
+new("Frame", { Position = UDim2.fromOffset(6, 34), Size = UDim2.new(1, -12, 0, 1),
+	BackgroundColor3 = line, BorderSizePixel = 0 }, win)
+
+list.ChildAdded:Connect(function(o)
+	if o:IsA("TextButton") then
+		o.Font, o.TextSize, o.TextXAlignment = Enum.Font.Code, 13, Enum.TextXAlignment.Left
+	end
+end)
+list.DescendantAdded:Connect(function(o)
+	if o:IsA("UICorner") then o.CornerRadius = UDim.new(0, 8) end
+end)
+dirty = true
+
+-- editable box with Run and Reset
+scroll.Size = UDim2.new(1, -218, 1, -190)
+code.TextEditable = true
+code.Size = UDim2.fromScale(1, 1)
+new("UIStroke", { Color = line }, scroll)
+
+button("Run edited", UDim2.new(0, 212, 1, -120), UDim2.fromOffset(198, 24), win, function()
+	if not loadstring then status.Text = "no loadstring here" return end
+	local fn, err = loadstring(code.Text)
+	if not fn then status.Text = "syntax: " .. tostring(err) return end
+	task.spawn(function()
+		local ok, runErr = pcall(fn)
+		status.Text = ok and "ran your code" or "error: " .. tostring(runErr)
+	end)
+end)
+button("Reset text", UDim2.new(0, 414, 1, -120), UDim2.fromOffset(198, 24), win, function() showCode() end)
+
+---------------- modern touches ----------------
+local Tween = game:GetService("TweenService")
+local function hover(b)
+	if not b:IsA("TextButton") then return end
+	local function fade(t) Tween:Create(b, TweenInfo.new(0.15), { BackgroundTransparency = t }):Play() end
+	b.MouseEnter:Connect(function() fade(0.25) end)
+	b.MouseLeave:Connect(function() fade(0) end)
+end
+for _, o in ipairs(gui:GetDescendants()) do
+	hover(o)
+	if o:IsA("TextButton") and (o.Text == "Replay" or o.Text == "Run edited") then
+		o.BackgroundColor3, o.TextColor3, o.Font = C.accent, C.bg, Enum.Font.GothamBold
+	end
+end
+list.ChildAdded:Connect(hover)
+title.Font, title.TextSize = Enum.Font.GothamBold, 15
+
+---------------- duplicate grouping ----------------
+-- identical generated code shares one history entry with a counter
+drain = function()
+	local n = math.min(#queue, 80)
+	local batch = table.move(queue, 1, n, 1, {})
+	queue = table.move(queue, n + 1, #queue, 1, {})
+	for _, call in ipairs(batch) do
+		local byDir = logs[call.remote]
+		if not byDir then byDir = {} logs[call.remote] = byDir end
+		local log = byDir[call.dir]
+		if not log and #order < CFG.maxRemotes then
+			log = { remote = call.remote, dir = call.dir, name = call.remote.Name, calls = {}, total = 0 }
+			byDir[call.dir] = log
+			order[#order + 1] = log
+		end
+		if log then
+			log.total = log.total + 1
+			local ok, sig = pcall(generate, log, call)
+			-- truncated or unsupported values can look alike while differing, never merge those
+			if not ok or call.cut or sig:find("unsupported", 1, true) or sig:find("cycle", 1, true) then sig = nil end
+			local same
+			for _, old in ipairs(log.calls) do
+				if CFG.merge ~= false and sig and old.sig == sig then same = old break end
+			end
+			if same then
+				same.count = same.count + 1
+			else
+				same, call.sig, call.count = call, sig, 1
+				table.insert(log.calls, call)
+				if #log.calls > CFG.maxCalls then
+					table.remove(log.calls, 1)
+					if selected == log then callIndex = math.max(1, callIndex - 1) end
+				end
+			end
+			dirty = true
+		end
+	end
+end
+
+local baseShow = showCode
+showCode = function()
+	baseShow()
+	local _, call = current()
+	if call then status.Text = status.Text .. "  seen x" .. (call.count or 1) end
+end
+
+---------------- drawn icon set ----------------
+gui.IgnoreGuiInset = true
+local PILL, SOFT = UDim.new(0.5, 0), UDim.new(0, 2)
+
+local function shape(parent, x, y, w, h, rot, col, corner)
+	local f = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(x, y),
+		Size = UDim2.fromOffset(w, h), Rotation = rot, BackgroundColor3 = col, BorderSizePixel = 0 }, parent)
+	if corner then new("UICorner", { CornerRadius = corner }, f) end
+end
+
+local function outline(parent, x, y, w, h, thick, col, corner)
+	local f = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(x, y),
+		Size = UDim2.fromOffset(w, h), BackgroundTransparency = 1, BorderSizePixel = 0 }, parent)
+	new("UIStroke", { Thickness = thick, Color = col }, f)
+	new("UICorner", { CornerRadius = corner }, f)
+end
+
+-- right-pointing triangle: a square rotated 45 degrees, clipped to half
+local function tri(parent, x, y, h, col)
+	local clip = new("Frame", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(h / 2, h),
+		BackgroundTransparency = 1, ClipsDescendants = true }, parent)
+	local side = h / math.sqrt(2)
+	shape(clip, 0, h / 2, side, side, 45, col)
+end
+
+-- every icon is drawn on a 16x16 grid
+local ICON = {}
+function ICON.up(f, c) shape(f, 8, 8, 2, 10, 0, c) shape(f, 5.4, 5.6, 2, 6, 45, c) shape(f, 10.6, 5.6, 2, 6, -45, c) end
+function ICON.down(f, c) shape(f, 8, 8, 2, 10, 0, c) shape(f, 5.4, 10.4, 2, 6, -45, c) shape(f, 10.6, 10.4, 2, 6, 45, c) end
+function ICON.pause(f, c) shape(f, 5.5, 8, 3, 10, 0, c, SOFT) shape(f, 10.5, 8, 3, 10, 0, c, SOFT) end
+function ICON.play(f, c) tri(f, 5, 2, 12, c) end
+function ICON.trash(f, c) shape(f, 8, 4.5, 12, 2, 0, c, SOFT) shape(f, 8, 3, 4, 1.6, 0, c, SOFT) outline(f, 8, 10, 8, 7, 1.6, c, SOFT) end
+function ICON.eye(f, c) outline(f, 8, 8, 12, 7, 1.6, c, PILL) shape(f, 8, 8, 4, 4, 0, c, PILL) end
+function ICON.eyeoff(f, c) ICON.eye(f, c) shape(f, 8, 8, 1.8, 16, 45, c) end
+function ICON.lock(f, c) outline(f, 6.6, 5.2, 6, 7, 1.6, c, SOFT) shape(f, 8, 11.5, 11, 7, 0, c, SOFT) end
+function ICON.gear(f, c)
+	outline(f, 8, 8, 6, 6, 2.4, c, PILL)
+	for i = 0, 7 do
+		local a = math.rad(i * 45)
+		shape(f, 8 + math.sin(a) * 6, 8 - math.cos(a) * 6, 2.8, 2.8, i * 45, c)
+	end
+end
+function ICON.back(f, c) shape(f, 10, 8, 8, 2, 0, c) shape(f, 5.2, 6.2, 2, 5, 45, c) shape(f, 5.2, 9.8, 2, 5, -45, c) end
+function ICON.left(f, c) shape(f, 8, 5.8, 2, 7, 45, c) shape(f, 8, 10.2, 2, 7, -45, c) end
+function ICON.right(f, c) shape(f, 8, 5.8, 2, 7, -45, c) shape(f, 8, 10.2, 2, 7, 45, c) end
+function ICON.copy(f, c) outline(f, 6, 6, 7, 7, 1.5, c, SOFT) outline(f, 10, 10, 7, 7, 1.5, c, SOFT) end
+function ICON.link(f, c) outline(f, 5.8, 8, 7, 4, 1.5, c, PILL) outline(f, 10.2, 8, 7, 4, 1.5, c, PILL) end
+function ICON.replay(f, c) outline(f, 8, 8, 10, 10, 1.7, c, PILL) tri(f, 6.5, 5, 6, c) end
+function ICON.block(f, c) outline(f, 8, 8, 11, 11, 1.8, c, PILL) shape(f, 8, 8, 1.8, 13, 45, c) end
+function ICON.search(f, c) outline(f, 7, 7, 8, 8, 1.7, c, PILL) shape(f, 12.4, 12.4, 2, 5, -45, c) end
+function ICON.close(f, c) shape(f, 8, 8, 2, 13, 45, c) shape(f, 8, 8, 2, 13, -45, c) end
+function ICON.minus(f, c) shape(f, 8, 8, 10, 2, 0, c, SOFT) end
+function ICON.window(f, c) outline(f, 8, 8, 12, 10, 1.6, c, SOFT) shape(f, 8, 4.8, 12, 1.6, 0, c) end
+function ICON.text(f, c) shape(f, 8, 4, 12, 2, 0, c) shape(f, 8, 9.5, 2, 11, 0, c) end
+function ICON.logo(f, c)
+	outline(f, 8, 8, 8, 8, 1.8, c, PILL)
+	shape(f, 8, 8, 3, 3, 0, c, PILL)
+	shape(f, 8, 1.5, 2, 3, 0, c) shape(f, 8, 14.5, 2, 3, 0, c)
+	shape(f, 1.5, 8, 3, 2, 0, c) shape(f, 14.5, 8, 3, 2, 0, c)
+end
+
+local function icon(kind, parent, col, size)
+	local f = new("Frame", { Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1 }, parent)
+	if size ~= 16 then new("UIScale", { Scale = size / 16 }, f) end
+	ICON[kind](f, col)
+	return f
+end
+
+-- text buttons get left padding, so the icon's negative x cancels it
+local function attach(b, kind, label)
+	local f = icon(kind, b, b.TextColor3, 15)
+	if label == false then
+		b.Text = ""
+		f.AnchorPoint, f.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
+	else
+		if label then b.Text = label end
+		new("UIPadding", { PaddingLeft = UDim.new(0, 22) }, b)
+		f.AnchorPoint, f.Position = Vector2.new(0, 0.5), UDim2.new(0, -14, 0.5, 0)
+	end
+	return f
+end
+
+local MAP = {
+	Outgoing = "up", Incoming = "down", Pause = "pause", Clear = "trash", ["Unignore all"] = "eye",
+	["Unblock all"] = "lock", Settings = "gear", ["Run edited"] = "play", ["Reset text"] = "back",
+	["< Older"] = "left", ["Newer >"] = "right", ["Copy code"] = "copy", ["Copy path"] = "link",
+	Replay = "replay", Ignore = "eyeoff", Block = "block", Decompile = "search",
+}
+local RENAME = { ["< Older"] = "Older", ["Newer >"] = "Newer" }
+local pauseIcon, resumeIcon
+
+for _, o in ipairs(win:GetDescendants()) do
+	if o:IsA("TextButton") then
+		if o.Text == "Unload" then attach(o, "close", false)
+		elseif o.Text == "-" then attach(o, "minus", false)
+		elseif MAP[o.Text] then
+			local isPause = o.Text == "Pause"
+			local f = attach(o, MAP[o.Text], RENAME[o.Text])
+			if isPause then
+				pauseIcon = f
+				resumeIcon = icon("play", o, o.TextColor3, 15)
+				resumeIcon.AnchorPoint, resumeIcon.Position = Vector2.new(0, 0.5), UDim2.new(0, -14, 0.5, 0)
+				resumeIcon.Visible = false
+			end
+		end
+	end
+end
+pauseBtn:GetPropertyChangedSignal("Text"):Connect(function()
+	local paused = pauseBtn.Text ~= "Pause"
+	pauseIcon.Visible, resumeIcon.Visible = not paused, paused
+end)
+
+new("UIPadding", { PaddingLeft = UDim.new(0, 30) }, title)
+local logo = icon("logo", title, C.accent, 18)
+logo.AnchorPoint, logo.Position = Vector2.new(0, 0.5), UDim2.new(0, -22, 0.5, 0)
+
+new("UIPadding", { PaddingLeft = UDim.new(0, 28) }, search)
+local lens = icon("search", search, Color3.fromRGB(150, 156, 196), 14)
+lens.AnchorPoint, lens.Position = Vector2.new(0, 0.5), UDim2.new(0, -20, 0.5, 0)
+
+-- remote rows: a small arrow shows which direction the list is on
+list.ChildAdded:Connect(function(b)
+	if not b:IsA("TextButton") then return end
+	new("UIPadding", { PaddingLeft = UDim.new(0, 28), PaddingRight = UDim.new(0, 6) }, b)
+	local f = icon(state.filter == "Out" and "up" or "down", b, Color3.fromRGB(150, 156, 196), 12)
+	f.AnchorPoint, f.Position = Vector2.new(0, 0.5), UDim2.new(0, -20, 0.5, 0)
+end)
+dirty = true
+
+search.TextXAlignment = Enum.TextXAlignment.Left
+status.TextXAlignment = Enum.TextXAlignment.Left
+new("UIPadding", { PaddingLeft = UDim.new(0, 8) }, status)
+
+---------------- settings panel ----------------
+do
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	local scale = win:FindFirstChildOfClass("UIScale")
+	local baseScale = scale.Scale
+	local MUTED, FAST = Color3.fromRGB(150, 156, 196), TweenInfo.new(0.15)
+	local SIZES = { { "Small", 0.8 }, { "Normal", 1 }, { "Large", 1.08 } }
+	local sizeIndex, defaultTextSize, defaultCalls = 2, code.TextSize, CFG.maxCalls
+	local refreshers, slot = {}, 0
+
+	function ICON.plus(f, c) shape(f, 8, 8, 10, 2, 0, c, SOFT) shape(f, 8, 8, 2, 10, 0, c, SOFT) end
+
+	local function refreshAll() for _, f in ipairs(refreshers) do f() end end
+
+	-- Active frame, so taps never reach the controls underneath
+	local panel = new("Frame", { Position = UDim2.fromOffset(6, 40), Size = UDim2.new(1, -12, 1, -46),
+		BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true, Visible = false, ZIndex = 20 }, win)
+	new("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
+	new("UIStroke", { Color = line, Thickness = 1 }, panel)
+
+	local head = text("TextLabel", "Settings", UDim2.fromOffset(14, 8), UDim2.new(1, -64, 0, 28), panel)
+	head.BackgroundTransparency, head.TextXAlignment = 1, Enum.TextXAlignment.Left
+	head.Font, head.TextSize = Enum.Font.GothamBold, 16
+	local closeBtn = button("", UDim2.new(1, -40, 0, 8), UDim2.fromOffset(28, 28), panel, function() panel.Visible = false end)
+	attach(closeBtn, "close", false)
+	hover(closeBtn)
+
+	local body = new("ScrollingFrame", { Position = UDim2.fromOffset(8, 44), Size = UDim2.new(1, -16, 1, -52),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = line,
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, panel)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+
+	local function section(label)
+		slot = slot + 1
+		local l = text("TextLabel", label:upper(), UDim2.new(), UDim2.new(1, -6, 0, 24), body)
+		l.BackgroundTransparency, l.TextColor3, l.TextSize, l.LayoutOrder = 1, MUTED, 11, slot
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		new("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingTop = UDim.new(0, 8) }, l)
+	end
+
+	local function card(kind, label, hint)
+		slot = slot + 1
+		local r = new("Frame", { Size = UDim2.new(1, -6, 0, 46), BackgroundColor3 = C.btn, BorderSizePixel = 0, LayoutOrder = slot }, body)
+		new("UICorner", { CornerRadius = UDim.new(0, 8) }, r)
+		local ic = icon(kind, r, C.accent, 16)
+		ic.AnchorPoint, ic.Position = Vector2.new(0, 0.5), UDim2.new(0, 12, 0.5, 0)
+		local name = text("TextLabel", label, UDim2.fromOffset(40, 5), UDim2.new(1, -226, 0, 20), r)
+		name.BackgroundTransparency, name.TextXAlignment, name.TextSize = 1, Enum.TextXAlignment.Left, 13
+		local note = text("TextLabel", hint, UDim2.fromOffset(40, 25), UDim2.new(1, -226, 0, 16), r)
+		note.BackgroundTransparency, note.TextXAlignment, note.TextSize, note.TextColor3 = 1, Enum.TextXAlignment.Left, 10, MUTED
+		return r
+	end
+
+	local function switch(row, read, change)
+		local track = new("TextButton", { Text = "", AutoButtonColor = false, AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(44, 24), BorderSizePixel = 0 }, row)
+		new("UICorner", { CornerRadius = PILL }, track)
+		local knob = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.fromOffset(18, 18),
+			BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, track)
+		new("UICorner", { CornerRadius = PILL }, knob)
+		local shown
+		local function refresh()
+			local on = read() == true
+			local color, pos = on and C.accent or line, UDim2.new(0, on and 23 or 3, 0.5, 0)
+			if shown == nil then
+				track.BackgroundColor3, knob.Position = color, pos
+			else
+				Tween:Create(track, FAST, { BackgroundColor3 = color }):Play()
+				Tween:Create(knob, FAST, { Position = pos }):Play()
+			end
+			shown = on
+		end
+		track.Activated:Connect(function() change() refresh() end)
+		refresh()
+		refreshers[#refreshers + 1] = refresh
+	end
+
+	local function segmented(row, options, getIndex, pick)
+		local holder = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
+			Size = UDim2.fromOffset(#options * 58 + 2, 28), BackgroundColor3 = C.panel, BorderSizePixel = 0 }, row)
+		new("UICorner", { CornerRadius = UDim.new(0, 8) }, holder)
+		local buttons, refresh = {}, nil
+		function refresh()
+			for i, b in ipairs(buttons) do
+				local on = i == getIndex()
+				b.BackgroundColor3, b.TextColor3 = on and C.accent or C.panel, on and C.bg or MUTED
+			end
+		end
+		for i, label in ipairs(options) do
+			local b = new("TextButton", { Text = label, AutoButtonColor = false, Position = UDim2.fromOffset((i - 1) * 58 + 2, 2),
+				Size = UDim2.fromOffset(56, 24), BackgroundColor3 = C.panel, TextColor3 = MUTED,
+				Font = Enum.Font.GothamMedium, TextSize = 11, BorderSizePixel = 0 }, holder)
+			new("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+			b.Activated:Connect(function() pick(i) refresh() end)
+			buttons[i] = b
+		end
+		refresh()
+		refreshers[#refreshers + 1] = refresh
+	end
+
+	local function stepper(row, get, set, step)
+		local holder = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
+			Size = UDim2.fromOffset(112, 28), BackgroundTransparency = 1 }, row)
+		local value = text("TextLabel", "", UDim2.fromOffset(30, 0), UDim2.fromOffset(52, 28), holder)
+		value.BackgroundColor3 = C.panel
+		local function refresh() value.Text = tostring(get()) end
+		local function side(x, kind, delta)
+			local b = button("", UDim2.fromOffset(x, 0), UDim2.fromOffset(28, 28), holder, function()
+				set(get() + delta * step)
+				refresh()
+			end)
+			b.BackgroundColor3 = C.panel
+			attach(b, kind, false)
+			hover(b)
+		end
+		side(0, "minus", -1)
+		side(84, "plus", 1)
+		refresh()
+		refreshers[#refreshers + 1] = refresh
+	end
+
+	local function actionCard(kind, label, hint, caption, fn)
+		local r = card(kind, label, hint)
+		local b = button(caption, UDim2.new(1, -92, 0.5, -14), UDim2.fromOffset(80, 28), r, fn)
+		b.BackgroundColor3 = C.panel
+		hover(b)
+	end
+
+	-- accent swatches recolor every object that currently wears the accent
+	local ACCENTS = { Color3.fromRGB(139, 124, 255), Color3.fromRGB(236, 120, 180), Color3.fromRGB(64, 206, 182),
+		Color3.fromRGB(230, 170, 70), Color3.fromRGB(86, 156, 255) }
+	local accentIndex, defaultAccent = 1, C.accent
+	local function recolor(color)
+		local old = C.accent
+		if color == old then return end
+		for _, o in ipairs(gui:GetDescendants()) do
+			if o:IsA("GuiObject") then
+				if not o:GetAttribute("fixed") and o.BackgroundColor3 == old then o.BackgroundColor3 = color end
+				if (o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox")) and o.TextColor3 == old then o.TextColor3 = color end
+			elseif o:IsA("UIStroke") and o.Color == old then
+				o.Color = color
+			end
+		end
+		C.accent, dirty = color, true
+	end
+	local function swatches(row)
+		local holder = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
+			Size = UDim2.fromOffset(#ACCENTS * 28, 28), BackgroundTransparency = 1 }, row)
+		local rings = {}
+		local function refresh()
+			for i, ring in ipairs(rings) do ring.Transparency = i == accentIndex and 0 or 1 end
+		end
+		for i, color in ipairs(ACCENTS) do
+			local b = new("TextButton", { Text = "", AutoButtonColor = false, Position = UDim2.fromOffset((i - 1) * 28 + 3, 3),
+				Size = UDim2.fromOffset(22, 22), BackgroundColor3 = color, BorderSizePixel = 0 }, holder)
+			b:SetAttribute("fixed", true)
+			new("UICorner", { CornerRadius = PILL }, b)
+			rings[i] = new("UIStroke", { Thickness = 2, Color = C.text, Transparency = 1 }, b)
+			b.Activated:Connect(function()
+				accentIndex = i
+				recolor(color)
+				refreshAll()
+			end)
+		end
+		refresh()
+		refreshers[#refreshers + 1] = refresh
+	end
+
+	function ICON.stack(f, c) shape(f, 8, 4, 12, 2, 0, c, SOFT) shape(f, 8, 8, 12, 2, 0, c, SOFT) shape(f, 8, 12, 12, 2, 0, c, SOFT) end
+	function ICON.lines(f, c) shape(f, 8, 4, 12, 2, 0, c, SOFT) shape(f, 6, 8, 8, 2, 0, c, SOFT) shape(f, 8, 12, 12, 2, 0, c, SOFT) end
+	function ICON.dot(f, c) outline(f, 8, 8, 12, 12, 1.6, c, PILL) shape(f, 8, 8, 5, 5, 0, c, PILL) end
+
+	section("Capture")
+	switch(card("pause", "Pause capture", "Stop recording new calls"), function() return state.paused end, function()
+		state.paused = not state.paused
+		pauseBtn.Text = state.paused and "Resume" or "Pause"
+	end)
+	switch(card("down", "Capture incoming", "Also record server to client events"), function() return state.incoming end, function()
+		state.incoming = not state.incoming
+		if state.incoming then
+			for _, o in ipairs(game:GetDescendants()) do pcall(watch, o) end
+			if not conns.added then conns.added = game.DescendantAdded:Connect(function(o) pcall(watch, o) end) end
+		end
+	end)
+	switch(card("copy", "Merge identical calls", "Same code counts up instead of repeating"), function() return CFG.merge ~= false end, function()
+		CFG.merge = CFG.merge == false
+	end)
+	switch(card("search", "Record caller script", "Adds the calling script to the code"), function() return CFG.caller ~= false end, function()
+		CFG.caller = CFG.caller == false
+	end)
+	stepper(card("stack", "History per remote", "How many different calls to keep"), function() return CFG.maxCalls end,
+		function(v) CFG.maxCalls = math.clamp(v, 20, 300) end, 20)
+
+	section("Appearance")
+	segmented(card("window", "Window size", "Scales the whole spy"), { "Small", "Normal", "Large" },
+		function() return sizeIndex end, function(i)
+			sizeIndex = i
+			scale.Scale = baseScale * SIZES[i][2]
+		end)
+	swatches(card("dot", "Accent color", "Buttons, switches and highlights"))
+	stepper(card("text", "Code text size", "Size of the code box text"), function() return code.TextSize end,
+		function(v) code.TextSize = math.clamp(v, 10, 20) end, 1)
+	switch(card("lines", "Wrap long lines", "Wrap code instead of scrolling sideways"), function() return code.TextWrapped end, function()
+		local wrap = not code.TextWrapped
+		code.TextWrapped = wrap
+		code.AutomaticSize = wrap and Enum.AutomaticSize.Y or Enum.AutomaticSize.XY
+	end)
+
+	section("Code output")
+	segmented(card("link", "Path style", "Paths in copied code"), { "Wait", "Find" },
+		function() return CFG.findFirst and 2 or 1 end, function(i) CFG.findFirst = i == 2 end)
+
+	section("General")
+	actionCard("logo", "Center window", "Bring the spy back to the middle", "Center", function()
+		win.Position = UDim2.fromScale(0.5, 0.5)
+	end)
+	actionCard("trash", "Clear history", "Forget every captured remote", "Clear", clear)
+	actionCard("back", "Reset settings", "Back to the defaults", "Reset", function()
+		state.paused, state.incoming = false, false
+		CFG.merge, CFG.caller, CFG.findFirst, CFG.maxCalls = true, true, false, defaultCalls
+		pauseBtn.Text = "Pause"
+		sizeIndex, scale.Scale = 2, baseScale
+		code.TextSize, code.TextWrapped, code.AutomaticSize = defaultTextSize, false, Enum.AutomaticSize.XY
+		accentIndex = 1
+		recolor(defaultAccent)
+		refreshAll()
+	end)
+
+	slot = slot + 1
+	local foot = text("TextLabel", "Toggle window: " .. CFG.toggleKey.Name .. "   -   Unload leaves the hooks as passthrough",
+		UDim2.new(), UDim2.new(1, -6, 0, 28), body)
+	foot.BackgroundTransparency, foot.TextColor3, foot.TextSize, foot.LayoutOrder = 1, MUTED, 10, slot
+
+	local open = button("Settings", UDim2.new(1, -112, 0, 6), UDim2.fromOffset(74, 28), win, function()
+		panel.Visible = not panel.Visible
+		if panel.Visible then refreshAll() end
+	end)
+	hover(open)
+	attach(open, "gear")
+end
